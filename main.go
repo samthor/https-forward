@@ -22,7 +22,7 @@ var (
 	flagHSTS    = flag.Duration("hsts", time.Hour*24, "duration for HSTS header")
 	flagTimeout = flag.Duration("timeout", time.Minute, "timeout for proxied hosts")
 	flagLog     = flag.Bool("log", false, "set to log all network requests")
-	flagEmail   = flag.String("email", "", "email to provide to LE")
+	flagEmail   = flag.String("email", "", "email to provide to autocert")
 )
 
 func main() {
