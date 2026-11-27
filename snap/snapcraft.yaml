@@ -1,5 +1,5 @@
 name: https-forward
-version: git
+adopt-info: https-forward
 summary: A forwarding HTTPS server using Let's Encrypt
 license: Apache-2.0
 description: "Provides a forwarding HTTPS server which transparently fetches and caches certificates via Let's Encrypt. This must run on 443 and 80 (just forwards to https://) and can't coexist with any other web server on your machine.
@@ -30,17 +30,21 @@ Restart with `snap restart https-forward` to reread the config file. You can rea
 
 type: app
 confinement: strict
-base: core20
+base: core24
+
+system-usernames:
+  snap_daemon: shared
+
 parts:
   https-forward:
     plugin: go
-      # source: https://github.com/samthor/https-forward
-      #go-importpath: github.com/samthor/https-forward
     source: .
-    build-snaps: [go/latest/stable]
-    source-type: git
     build-packages:
       - gcc
+      - git
+    override-pull: |
+      craftctl default
+      craftctl set version="0+git.$(git rev-parse --short HEAD)"
 
 apps:
   https-forward:

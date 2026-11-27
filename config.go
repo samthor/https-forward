@@ -2,11 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -21,25 +22,25 @@ type hostConfig struct {
 }
 
 func (hc *hostConfig) Allow(username, password string) bool {
-	if hc.username != "" && hc.username != username {
+	if hc.username != "" && subtle.ConstantTimeCompare([]byte(hc.username), []byte(username)) != 1 {
 		return false
 	}
-	if hc.password != "" && hc.password != password {
+	if hc.password != "" && subtle.ConstantTimeCompare([]byte(hc.password), []byte(password)) != 1 {
 		return false
 	}
 	return true
 }
 
 type configHolder struct {
-	lock        sync.Mutex
+	lock        sync.RWMutex
 	configFixed map[string]*hostConfig
 	configMatch []func(string) *hostConfig
 	transport   *http.Transport
 }
 
 func (ch *configHolder) For(host string) (*hostConfig, bool) {
-	ch.lock.Lock()
-	defer ch.lock.Unlock()
+	ch.lock.RLock()
+	defer ch.lock.RUnlock()
 
 	out, ok := ch.configFixed[host]
 	if ok {
@@ -49,7 +50,6 @@ func (ch *configHolder) For(host string) (*hostConfig, bool) {
 	for _, m := range ch.configMatch {
 		config := m(host)
 		if config != nil {
-			ch.configFixed[host] = config
 			return config, true
 		}
 	}
@@ -58,18 +58,15 @@ func (ch *configHolder) For(host string) (*hostConfig, bool) {
 }
 
 func (ch *configHolder) Read(f string) error {
-	b, err := ioutil.ReadFile(f)
+	b, err := os.ReadFile(f)
 	if err != nil {
 		return err
 	}
 
 	var suffix string
 
-	ch.lock.Lock()
-	defer ch.lock.Unlock()
-
-	ch.configFixed = make(map[string]*hostConfig)
-	ch.configMatch = make([]func(string) *hostConfig, 0)
+	configFixed := make(map[string]*hostConfig)
+	configMatch := make([]func(string) *hostConfig, 0)
 
 	lines := bytes.Split(b, []byte("\n"))
 	for _, line := range lines {
@@ -117,6 +114,12 @@ func (ch *configHolder) Read(f string) error {
 			continue
 		}
 
+		if !strings.ContainsAny(qualified, "*?") {
+			configFixed[qualified] = hc
+			log.Printf("config- matched: %s => %s", qualified, hc.target)
+			continue
+		}
+
 		match := buildMatch(qualified)
 		matchHostConfig := func(q string) *hostConfig {
 			if match(q) {
@@ -124,10 +127,16 @@ func (ch *configHolder) Read(f string) error {
 			}
 			return nil
 		}
-		ch.configMatch = append(ch.configMatch, matchHostConfig)
+		configMatch = append(configMatch, matchHostConfig)
 		log.Printf("config- matched: %s => %s", qualified, hc.target)
 	}
-	log.Printf("config- DONE, %d valid entries", len(ch.configMatch))
+
+	ch.lock.Lock()
+	ch.configFixed = configFixed
+	ch.configMatch = configMatch
+	ch.lock.Unlock()
+
+	log.Printf("config- DONE, %d valid entries", len(configFixed)+len(configMatch))
 
 	return nil
 }
@@ -142,7 +151,7 @@ func isValidDomain(q string) bool {
 }
 
 func buildMatch(q string) func(string) bool {
-	if !strings.Contains(q, "*") {
+	if !strings.ContainsAny(q, "*?") {
 		return func(check string) bool {
 			return check == q
 		}
@@ -166,35 +175,32 @@ func buildMatch(q string) func(string) bool {
 func buildProxy(target string, auth bool, transport http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Transport: transport,
-		Director: func(req *http.Request) {
-			// nb. go1.18 at least only adds "X-Forwarded-For", nothing else
-			req.Header.Set("X-Forwarded-Host", req.Host)
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetXForwarded()
+			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
 
 			forwardParts := []string{
 				"proto=https",
-				fmt.Sprintf("host=%s", req.Host),
+				fmt.Sprintf("host=%s", pr.In.Host),
 			}
-			if req.RemoteAddr != "" {
-				isV6 := !strings.Contains(req.RemoteAddr, ".")
+			if pr.In.RemoteAddr != "" {
+				isV6 := !strings.Contains(pr.In.RemoteAddr, ".")
 				if isV6 {
-					forwardParts = append(forwardParts, fmt.Sprintf("for=\"%s\"", req.RemoteAddr))
+					forwardParts = append(forwardParts, fmt.Sprintf("for=%q", pr.In.RemoteAddr))
 				} else {
-					forwardParts = append(forwardParts, fmt.Sprintf("for=%s", req.RemoteAddr))
+					forwardParts = append(forwardParts, fmt.Sprintf("for=%s", pr.In.RemoteAddr))
 				}
 			}
-			req.Header.Add("Forwarded", strings.Join(forwardParts, ";"))
+			pr.Out.Header.Set("Forwarded", strings.Join(forwardParts, ";"))
 
 			if auth {
-				// if we use auth, don't pass on Authoriation header
-				req.Header.Del("Authorization")
-			}
-			if _, ok := req.Header["User-Agent"]; !ok {
-				req.Header.Set("User-Agent", "") // don't allow default value here
+				// if we use auth, don't pass on Authorization header
+				pr.Out.Header.Del("Authorization")
 			}
 
-			req.Host = target
-			req.URL.Scheme = "http"
-			req.URL.Host = target
+			pr.Out.Host = target
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = target
 		},
 	}
 }

@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"path"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +31,7 @@ func main() {
 	var (
 		flagConfig *string
 		flagCache  *string
+		flagUser   *string
 	)
 
 	// configure flagConfig, in snap use common across revisions
@@ -47,13 +50,20 @@ func main() {
 		flagCache = flag.String("cache", "/tmp/autocert", "cert cache directory, blank for memory")
 	}
 
+	defaultUser := ""
+	if os.Getenv("SNAP_DATA") != "" {
+		defaultUser = "snap_daemon"
+	}
+	flagUser = flag.String("user", defaultUser, "user to drop privileges to after binding ports")
+
 	flag.Parse()
-	log.Printf("config=%v, cache=%v", *flagConfig, *flagCache)
+	log.Printf("config=%v, cache=%v, user=%v", *flagConfig, *flagCache, *flagUser)
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = *flagTimeout
 
 	config := &configHolder{
-		transport: &http.Transport{
-			ResponseHeaderTimeout: *flagTimeout,
-		},
+		transport: transport,
 	}
 	err := config.Read(*flagConfig)
 	if err != nil {
@@ -67,7 +77,7 @@ func main() {
 		for range c {
 			err := config.Read(*flagConfig)
 			if err != nil {
-				log.Fatalf("could not read config: %v", err)
+				log.Printf("could not reload config: %v", err)
 			}
 		}
 	}()
@@ -106,14 +116,10 @@ func main() {
 		// auth if needed
 		if hc.auth {
 			username, password, ok := r.BasicAuth()
-			if !ok {
-				v := fmt.Sprintf(`Basic realm="%s"`, host)
+			if !ok || !hc.Allow(username, password) {
+				v := fmt.Sprintf("Basic realm=%q", host)
 				w.Header().Set("WWW-Authenticate", v)
 				http.Error(w, "", http.StatusUnauthorized)
-				return
-			}
-			if allowed := hc.Allow(username, password); !allowed {
-				http.Error(w, "", http.StatusForbidden)
 				return
 			}
 		}
@@ -167,11 +173,26 @@ func main() {
 		return getCertificate(hello)
 	}
 
+	httpListener, err := net.Listen("tcp", ":http")
+	if err != nil {
+		log.Fatalf("could not listen on :http: %v", err)
+	}
+	httpsListener, err := net.Listen("tcp", ":https")
+	if err != nil {
+		log.Fatalf("could not listen on :https: %v", err)
+	}
+
+	err = dropPrivileges(*flagUser, *flagCache)
+	if err != nil {
+		log.Fatalf("could not drop privileges: %v", err)
+	}
+
 	// include certManager's HTTP in https?
 	server := &http.Server{
-		Addr:      ":https",
-		Handler:   certManager.HTTPHandler(http.HandlerFunc(hostRouter)),
-		TLSConfig: tlsConfig,
+		Handler:           certManager.HTTPHandler(http.HandlerFunc(hostRouter)),
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// must call this outside handler; _enables_ http-01
@@ -183,10 +204,75 @@ func main() {
 			}
 			autocertHTTPHandler.ServeHTTP(w, r)
 		}
-		log.Fatal(http.ListenAndServe(":http", h))
+		httpServer := &http.Server{
+			Handler:           h,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		log.Fatal(httpServer.Serve(httpListener))
 	}()
 
-	log.Fatal(server.ListenAndServeTLS("", ""))
+	log.Fatal(server.ServeTLS(httpsListener, "", ""))
+}
+
+// dropPrivileges switches the current process to the specified system user.
+func dropPrivileges(username, cacheDir string) error {
+	if username == "" {
+		return nil
+	}
+	u, err := user.Lookup(username)
+	if err != nil {
+		return err
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return err
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return err
+	}
+
+	if cacheDir != "" {
+		err = prepareCacheDir(cacheDir, uid, gid)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := syscall.Setgroups(nil); err != nil {
+		return fmt.Errorf("setgroups: %w", err)
+	}
+	if err := syscall.Setgid(gid); err != nil {
+		return fmt.Errorf("setgid: %w", err)
+	}
+	if err := syscall.Setuid(uid); err != nil {
+		return fmt.Errorf("setuid: %w", err)
+	}
+	log.Printf("dropped privileges to user=%s (uid=%d gid=%d)", username, uid, gid)
+	return nil
+}
+
+// prepareCacheDir ensures the cache directory and its existing entries are owned by uid and gid.
+func prepareCacheDir(cacheDir string, uid, gid int) error {
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		return err
+	}
+	// temporarily own cacheDir as root so we can traverse it without CAP_DAC_OVERRIDE
+	if err := os.Chown(cacheDir, 0, 0); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		err = os.Chown(path.Join(cacheDir, entry.Name()), uid, gid)
+		if err != nil {
+			return err
+		}
+	}
+	return os.Chown(cacheDir, uid, gid)
 }
 
 func stripPort(hostport string) string {
