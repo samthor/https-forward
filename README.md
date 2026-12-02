@@ -27,10 +27,14 @@ Otherwise, the default configuration is read at `/etc/https-forward`.
 
 Either way, it should be authored like this:
 
-    # hostname            forward-to          optional-basic-auth
+    # hostname            forward-to                      optional-basic-auth
     host.example.com      localhost:8080
-    blah.example.com      192.168.86.24:7999  user:pass
-    user-only.example.com localhost:9002      user       # accepts any password
+    blah.example.com      192.168.86.24:7999              user:pass
+    user-only.example.com localhost:9002                  user       # accepts any password
+
+    # Redirects (start forward-to with https:// or http://)
+    old.example.com       https://new.example.com                    # preserves path & query
+    docs.example.com      https://github.com/samthor/https-forward   # redirects to fixed URL
    
     # Specify host with '.' to suffix all following
     .example.com
@@ -51,6 +55,15 @@ Either way, it should be authored like this:
 You'd replace it with a domain name you controlled, preferably with a [wildcard DNS](https://en.wikipedia.org/wiki/Wildcard_DNS_record) record like `*.example.com`.)
 
 Restart or send `SIGHUP` to the binary to reread the config file.
+
+## Snap Options & Custom Ports
+
+When installed via Snap, you can configure flags using `sudo snap set https-forward`:
+
+```bash
+sudo snap set https-forward http-port=":80" https-port=":443"
+sudo snap set https-forward log="true" email="you@example.com"
+```
 
 ## Notes
 

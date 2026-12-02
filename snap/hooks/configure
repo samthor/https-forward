@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+
+# restart the daemon whenever snap configuration options change
+snapctl restart "${SNAP_INSTANCE_NAME}.https-forward" 2>/dev/null || true

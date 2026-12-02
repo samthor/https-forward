@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -14,11 +15,13 @@ import (
 )
 
 type hostConfig struct {
-	target   string
-	auth     bool
-	username string
-	password string
-	proxy    *httputil.ReverseProxy
+	target       string
+	redirect     string
+	redirectPath bool
+	auth         bool
+	username     string
+	password     string
+	proxy        *httputil.ReverseProxy
 }
 
 func (hc *hostConfig) Allow(username, password string) bool {
@@ -29,6 +32,14 @@ func (hc *hostConfig) Allow(username, password string) bool {
 		return false
 	}
 	return true
+}
+
+// RedirectURL builds the target redirect location for an incoming HTTP request.
+func (hc *hostConfig) RedirectURL(r *http.Request) string {
+	if hc.redirectPath {
+		return hc.redirect
+	}
+	return strings.TrimRight(hc.redirect, "/") + r.URL.RequestURI()
 }
 
 type configHolder struct {
@@ -74,11 +85,14 @@ func (ch *configHolder) Read(f string) error {
 		if comment > -1 {
 			line = line[:comment]
 		}
-		f := bytes.Fields(line)
+		fields := bytes.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
 
 		// line like ".foo.bar.com", start new hostname group
-		if len(f) == 1 && f[0][0] == '.' {
-			suffix = string(f[0])
+		if len(fields) == 1 && fields[0][0] == '.' {
+			suffix = string(fields[0])
 			if suffix == "." {
 				suffix = ""
 				log.Printf("config- reset suffix")
@@ -89,28 +103,12 @@ func (ch *configHolder) Read(f string) error {
 		}
 
 		// otherwise we expect "blah localhost:8080 opt_user:and_pass"
-		if len(f) > 3 || len(f) == 0 {
+		if len(fields) > 3 {
 			continue
 		}
-		qualified := string(f[0]) + suffix
-		hc := &hostConfig{}
 
-		if len(f) > 2 {
-			parts := bytes.SplitN(f[2], []byte{byte(':')}, 2)
-			hc.username = string(parts[0])
-			if len(parts) == 2 {
-				hc.password = string(parts[1])
-			}
-			hc.auth = true
-		}
-
-		if len(f) > 1 {
-			hc.target = string(f[1])
-			hc.proxy = buildProxy(hc.target, hc.auth, ch.transport)
-		}
-
-		if !isValidDomain(qualified) {
-			log.Printf("config- skipping invalid domain: %s", qualified)
+		hc, qualified, ok := ch.parseEntry(fields, suffix)
+		if !ok {
 			continue
 		}
 
@@ -139,6 +137,47 @@ func (ch *configHolder) Read(f string) error {
 	log.Printf("config- DONE, %d valid entries", len(configFixed)+len(configMatch))
 
 	return nil
+}
+
+// parseEntry constructs a hostConfig from a tokenized config line.
+func (ch *configHolder) parseEntry(fields [][]byte, suffix string) (hc *hostConfig, qualified string, ok bool) {
+	qualified = string(fields[0]) + suffix
+	if !isValidDomain(qualified) {
+		log.Printf("config- skipping invalid domain: %s", qualified)
+		return nil, "", false
+	}
+
+	hc = &hostConfig{}
+	if len(fields) > 2 {
+		parts := bytes.SplitN(fields[2], []byte{byte(':')}, 2)
+		hc.username = string(parts[0])
+		if len(parts) == 2 {
+			hc.password = string(parts[1])
+		}
+		hc.auth = true
+	}
+
+	if len(fields) > 1 {
+		hc.target = string(fields[1])
+		if isRedirectTarget(hc.target) {
+			u, err := url.Parse(hc.target)
+			if err != nil || u.Host == "" {
+				log.Printf("config- skipping invalid redirect target for %s: %s", qualified, hc.target)
+				return nil, "", false
+			}
+			hc.redirect = hc.target
+			hc.redirectPath = (u.Path != "" && u.Path != "/") || u.RawQuery != ""
+		} else {
+			hc.proxy = buildProxy(hc.target, hc.auth, ch.transport)
+		}
+	}
+
+	return hc, qualified, true
+}
+
+// isRedirectTarget reports whether the target string is an HTTP or HTTPS redirect URL.
+func isRedirectTarget(target string) bool {
+	return strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "http://")
 }
 
 // Checks domain for validity. Allows * and ? for globbing.

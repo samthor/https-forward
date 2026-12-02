@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"os/user"
 	"path"
@@ -21,10 +22,12 @@ import (
 )
 
 var (
-	flagHSTS    = flag.Duration("hsts", time.Hour*24, "duration for HSTS header")
-	flagTimeout = flag.Duration("timeout", time.Minute, "timeout for proxied hosts")
-	flagLog     = flag.Bool("log", false, "set to log all network requests")
-	flagEmail   = flag.String("email", "", "email to provide to autocert")
+	flagHSTS      = flag.Duration("hsts", time.Hour*24, "duration for HSTS header")
+	flagTimeout   = flag.Duration("timeout", time.Minute, "timeout for proxied hosts")
+	flagLog       = flag.Bool("log", false, "set to log all network requests")
+	flagEmail     = flag.String("email", "", "email to provide to autocert")
+	flagHTTPPort  = flag.String("http-port", ":http", "address or port for HTTP server")
+	flagHTTPSPort = flag.String("https-port", ":https", "address or port for HTTPS server")
 )
 
 func main() {
@@ -56,8 +59,14 @@ func main() {
 	}
 	flagUser = flag.String("user", defaultUser, "user to drop privileges to after binding ports")
 
+	applySnapConfig()
 	flag.Parse()
-	log.Printf("config=%v, cache=%v, user=%v", *flagConfig, *flagCache, *flagUser)
+
+	httpAddr := normalizeAddr(*flagHTTPPort)
+	httpsAddr := normalizeAddr(*flagHTTPSPort)
+
+	log.Printf("config=%v, cache=%v, user=%v, http=%v, https=%v",
+		*flagConfig, *flagCache, *flagUser, httpAddr, httpsAddr)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = *flagTimeout
@@ -124,6 +133,12 @@ func main() {
 			}
 		}
 
+		// redirect if configured
+		if hc.redirect != "" {
+			http.Redirect(w, r, hc.RedirectURL(r), http.StatusFound)
+			return
+		}
+
 		// success
 		if hc.proxy != nil {
 			hc.proxy.ServeHTTP(w, r)
@@ -157,6 +172,20 @@ func main() {
 		certManager.Cache = autocert.DirCache(*flagCache)
 	}
 
+	httpListener, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		log.Fatalf("could not listen on %s: %v", httpAddr, err)
+	}
+	httpsListener, err := net.Listen("tcp", httpsAddr)
+	if err != nil {
+		log.Fatalf("could not listen on %s: %v", httpsAddr, err)
+	}
+
+	err = dropPrivileges(*flagUser, *flagCache)
+	if err != nil {
+		log.Fatalf("could not drop privileges: %v", err)
+	}
+
 	// configure tlsConfig to allow self-signed on "localhost" which comes from e.g. Cloudflare
 	tlsConfig := certManager.TLSConfig()
 	getCertificate := tlsConfig.GetCertificate
@@ -171,20 +200,6 @@ func main() {
 			log.Printf("tls init %+v", hello)
 		}
 		return getCertificate(hello)
-	}
-
-	httpListener, err := net.Listen("tcp", ":http")
-	if err != nil {
-		log.Fatalf("could not listen on :http: %v", err)
-	}
-	httpsListener, err := net.Listen("tcp", ":https")
-	if err != nil {
-		log.Fatalf("could not listen on :https: %v", err)
-	}
-
-	err = dropPrivileges(*flagUser, *flagCache)
-	if err != nil {
-		log.Fatalf("could not drop privileges: %v", err)
 	}
 
 	// include certManager's HTTP in https?
@@ -213,6 +228,36 @@ func main() {
 	}()
 
 	log.Fatal(server.ServeTLS(httpsListener, "", ""))
+}
+
+// applySnapConfig reads snap configuration values via snapctl when running inside a Snap.
+func applySnapConfig() {
+	if os.Getenv("SNAP") == "" {
+		return
+	}
+	keys := []string{"http-port", "https-port", "email", "log", "hsts", "timeout"}
+	for _, key := range keys {
+		out, err := exec.Command("snapctl", "get", key).Output()
+		if err != nil {
+			continue
+		}
+		val := strings.TrimSpace(string(out))
+		if val != "" {
+			_ = flag.Set(key, val)
+		}
+	}
+}
+
+// normalizeAddr ensures a bare port number like "8080" is formatted as ":8080".
+func normalizeAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || addr == "0" {
+		return ""
+	}
+	if !strings.Contains(addr, ":") {
+		return ":" + addr
+	}
+	return addr
 }
 
 // dropPrivileges switches the current process to the specified system user.
