@@ -71,9 +71,11 @@ func authorizeRequest(w http.ResponseWriter, r *http.Request, host string, hc *h
 	return false
 }
 
-// serveFallback writes the placeholder HTML page on "/" or 404 Not Found for other requests.
+// serveFallback writes 404 Not Found, including the placeholder HTML page for browser requests to "/".
 func serveFallback(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" && strings.Contains(r.Header.Get("Accept"), "text/html") {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, fallbackHTML)
 		return
 	}

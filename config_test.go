@@ -223,13 +223,16 @@ jellyfin localhost:8096
 
 	router := newHostRouter(ch, 24*time.Hour, false)
 
-	// Unmatched wildcard host serves HTML fallback on "/" and 404 on other paths.
+	// Unmatched wildcard host serves 404 with HTML fallback on "/" and empty 404 on other paths.
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "https://whatever.glebe.dev/", nil)
 	req.Header.Set("Accept", "text/html")
 	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "¯\\_(ツ)_/¯") {
-		t.Fatalf("expected fallback HTML for whatever.glebe.dev, got code=%d body=%q", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "¯\\_(ツ)_/¯") {
+		t.Fatalf("expected 404 fallback HTML for whatever.glebe.dev, got code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("unexpected Content-Type header: %q", ct)
 	}
 	if hsts := rec.Header().Get("Strict-Transport-Security"); hsts != "max-age=86400; includeSubDomains" {
 		t.Fatalf("unexpected HSTS header: %q", hsts)
