@@ -89,16 +89,16 @@ sudo snap set https-forward ca="gts" eab-hmac="<b64-hmac>" eab-kid="<kid>"
 
 All these flags could also be passed via e.g., `-ca=...`, if you're running https-forward directly.
 
-## Wildcard Certificates (`*.example.com`)
+## Wildcard Certificates
 
 By default (`-ca=letsencrypt`), https-forward uses Let's Encrypt with per-host `http-01` / `tls-alpn-01` certificates.
-Because public CAs log issued certificates to public **Certificate Transparency (CT) logs**, individual subdomains (e.g., secret.example.com) become publicly visible.
+Because public CAs log issued certificates to public Certificate Transparency logs, individual subdomains (e.g., secret.example.com) become publicly visible.
 
 As of December 2026, [Google Trust Services](https://pki.goog/) supports `dns-persist-01` which lets you obtain wildcard certificates without much effort.
 You will have to add a single static DNS `TXT` record to your domain, but this is a one-time step.
 
 First, follow the configuration steps above to set up GTS via `gcloud`.
-Once you do this, add a `*.domain` wildcard suffix group:
+Once you do this, add a `*.domain` wildcard suffix group to your config file:
 
 ```
 *.example.com
@@ -116,7 +116,7 @@ If incoming HTTPS requests take a long time and then fail, the certificate autho
 Unfortunately, the `autocert` client in Go isn't very verbose about this.
 This happens on a per-domain basis (rather than say, from your client IP), so just try a new domain (even a subdomain).
 
-This service only forwards _to_ `http://` hosts, not secure hosts.
+This service only forwards _to_ http:// hosts, not secure hosts.
 
 ## Release Instructions
 
