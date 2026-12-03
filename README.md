@@ -85,11 +85,11 @@ To obtain a single **wildcard certificate** (`*.example.com`) without exposing D
    gcloud services enable publicca.googleapis.com
    gcloud publicca external-account-keys create
    ```
-2. **Switch `https-forward` to GTS** (via Snap or CLI flags):
+2. **Switch `https-forward` to GTS** (via Snap or CLI flags; GTS requires a contact `email` on initial registration):
    ```bash
-   sudo snap set https-forward ca=gts eab-kid="<keyId>" eab-hmac="<b64MacKey>"
+   sudo snap set https-forward ca=gts email="you@example.com" eab-kid="<keyId>" eab-hmac="<b64MacKey>"
    ```
-   *(After initial account registration succeeds, the GTS account key is saved in cache and `eab-kid`/`eab-hmac` are no longer needed for renewals.)*
+   *(After initial account registration succeeds, the GTS account key is saved in cache and `eab-kid`/`eab-hmac` are no longer needed for renewals and can be unset via `sudo snap unset https-forward eab-kid eab-hmac`.)*
 3. **Add a `*.domain` wildcard suffix group (or inline `*.domain target` rule)** in `/var/snap/https-forward/common/config`:
    ```text
    *.example.com
@@ -99,15 +99,16 @@ To obtain a single **wildcard certificate** (`*.example.com`) without exposing D
    - Multi-level hostnames (like `foo.bar` under `*.example.com`) are invalid for single-level wildcards and will be warned and skipped.
    - To match arbitrary subdomains with *per-host* `http-01` certs instead of a wildcard cert, place `* localhost:9000` under a `.example.com` suffix (without `*.`).
    - Wildcard entries fail closed if `dns-persist-01` fails, so private subdomains are never leaked to CT logs via `http-01`.
-4. **Restart and copy the static DNS `TXT` record from logs:**
+4. **Restart and copy the required static DNS `TXT` record from the logs:**
    ```bash
    sudo snap restart https-forward
    sudo journalctl -u snap.https-forward.https-forward -n 30 --no-pager
    ```
-   `https-forward` logs the exact static record to create once in your DNS provider:
+   `https-forward` will log the exact static DNS record you need to create once in your DNS provider:
    ```text
    _validation-persist.example.com.  IN  TXT  "pki.goog; accounturi=https://dv.acme-v02.api.pki.goog/account/<id>; policy=wildcard"
    ```
+   **Note:** Initial HTTPS requests to `*.example.com` will fail until this `TXT` record has been created and propagated to your authoritative DNS servers (there is a 30-second retry cooldown after a failed attempt).
 
 ## Notes
 

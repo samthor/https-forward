@@ -208,8 +208,8 @@ func (pm *persistManager) EnsureAccount(ctx context.Context) (uri string, err er
 		return pm.saveAccountURI(acct.URI), nil
 	}
 
-	if pm.profile.requiresEAB && pm.eab == nil {
-		return "", fmt.Errorf("CA %s requires -eab-kid and -eab-hmac for initial account registration", pm.profile.name)
+	if pm.profile.requiresEAB && (pm.eab == nil || pm.email == "") {
+		return "", fmt.Errorf("CA %s requires -email, -eab-kid, and -eab-hmac for initial account registration", pm.profile.name)
 	}
 
 	reg := &acme.Account{
