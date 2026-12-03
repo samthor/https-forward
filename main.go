@@ -181,13 +181,17 @@ func main() {
 		log.Fatalf("could not listen on %s: %v", httpsAddr, err)
 	}
 
-	err = dropPrivileges(*flagUser, *flagCache, caCacheDir)
+	err = dropPrivileges(*flagUser, *flagCache)
 	if err != nil {
 		log.Fatalf("could not drop privileges: %v", err)
 	}
 
 	var cache autocert.Cache
 	if caCacheDir != "" {
+		// create CA cache subdirectory after dropping privileges so it is owned by the runtime user
+		if err := os.MkdirAll(caCacheDir, 0700); err != nil {
+			log.Fatalf("could not create cache directory %s: %v", caCacheDir, err)
+		}
 		cache = autocert.DirCache(caCacheDir)
 	}
 
@@ -324,7 +328,7 @@ func normalizeAddr(addr string) string {
 }
 
 // dropPrivileges switches the current process to the specified system user.
-func dropPrivileges(username, rootCacheDir, caCacheDir string) error {
+func dropPrivileges(username, rootCacheDir string) error {
 	if username == "" {
 		return nil
 	}
@@ -341,11 +345,6 @@ func dropPrivileges(username, rootCacheDir, caCacheDir string) error {
 		return err
 	}
 
-	if caCacheDir != "" {
-		if err := os.MkdirAll(caCacheDir, 0700); err != nil {
-			return err
-		}
-	}
 	if rootCacheDir != "" {
 		if err := prepareCacheDir(rootCacheDir, uid, gid); err != nil {
 			return err
