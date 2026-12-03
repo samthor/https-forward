@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 )
 
@@ -28,6 +29,9 @@ var (
 	flagEmail     = flag.String("email", "", "email to provide to autocert")
 	flagHTTPPort  = flag.String("http-port", ":http", "address or port for HTTP server")
 	flagHTTPSPort = flag.String("https-port", ":https", "address or port for HTTPS server")
+	flagCA        = flag.String("ca", "letsencrypt", "ACME CA to use: letsencrypt, gts, or letsencrypt-staging")
+	flagEABKID    = flag.String("eab-kid", "", "ACME External Account Binding key ID (for initial GTS registration)")
+	flagEABHMAC   = flag.String("eab-hmac", "", "ACME External Account Binding base64 HMAC key (for initial GTS registration)")
 )
 
 func main() {
@@ -62,11 +66,24 @@ func main() {
 	applySnapConfig()
 	flag.Parse()
 
+	profile, err := resolveCAProfile(*flagCA)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	eab, err := decodeEAB(*flagEABKID, *flagEABHMAC)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+
 	httpAddr := normalizeAddr(*flagHTTPPort)
 	httpsAddr := normalizeAddr(*flagHTTPSPort)
+	caCacheDir := *flagCache
+	if caCacheDir != "" && profile.cacheSubdir != "" {
+		caCacheDir = path.Join(caCacheDir, profile.cacheSubdir)
+	}
 
-	log.Printf("config=%v, cache=%v, user=%v, http=%v, https=%v",
-		*flagConfig, *flagCache, *flagUser, httpAddr, httpsAddr)
+	log.Printf("config=%v, cache=%v, ca=%v, user=%v, http=%v, https=%v",
+		*flagConfig, caCacheDir, profile.name, *flagUser, httpAddr, httpsAddr)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = *flagTimeout
@@ -74,26 +91,19 @@ func main() {
 	config := &configHolder{
 		transport: transport,
 	}
-	err := config.Read(*flagConfig)
+	err = config.Read(*flagConfig)
 	if err != nil {
 		log.Fatalf("could not read config: %v", err)
 	}
 
-	// listen to SIGHUP for config changes
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGHUP)
-	go func() {
-		for range c {
-			err := config.Read(*flagConfig)
-			if err != nil {
-				log.Printf("could not reload config: %v", err)
-			}
-		}
-	}()
-
 	hostPolicy := func(c context.Context, host string) error {
-		if _, ok := config.For(host); !ok {
+		hc, ok := config.For(host)
+		if !ok {
 			return fmt.Errorf("disallowing host: %v", host)
+		}
+		if hc.wildcardBase != "" {
+			// prevent direct http-01/tls-alpn-01 cert issuance from leaking wildcard hostnames
+			return fmt.Errorf("disallowing direct cert for wildcard host: %v", host)
 		}
 		if *flagLog {
 			log.Printf("allowing host: %v", host)
@@ -162,16 +172,6 @@ func main() {
 		}
 	}
 
-	// setup normal certManager
-	certManager := autocert.Manager{
-		Prompt:     autocert.AcceptTOS,
-		HostPolicy: hostPolicy,
-		Email:      *flagEmail,
-	}
-	if *flagCache != "" {
-		certManager.Cache = autocert.DirCache(*flagCache)
-	}
-
 	httpListener, err := net.Listen("tcp", httpAddr)
 	if err != nil {
 		log.Fatalf("could not listen on %s: %v", httpAddr, err)
@@ -181,12 +181,71 @@ func main() {
 		log.Fatalf("could not listen on %s: %v", httpsAddr, err)
 	}
 
-	err = dropPrivileges(*flagUser, *flagCache)
+	err = dropPrivileges(*flagUser, *flagCache, caCacheDir)
 	if err != nil {
 		log.Fatalf("could not drop privileges: %v", err)
 	}
 
-	// configure tlsConfig to allow self-signed on "localhost" which comes from e.g. Cloudflare
+	var cache autocert.Cache
+	if caCacheDir != "" {
+		cache = autocert.DirCache(caCacheDir)
+	}
+
+	acctKey, err := loadOrCreateAccountKey(context.Background(), cache)
+	if err != nil {
+		log.Fatalf("could not prepare ACME account key: %v", err)
+	}
+	acmeClient := &acme.Client{
+		Key:          acctKey,
+		DirectoryURL: profile.directoryURL,
+	}
+
+	persistMgr := &persistManager{
+		profile: profile,
+		cache:   cache,
+		client:  acmeClient,
+		eab:     eab,
+		email:   *flagEmail,
+		logReq:  *flagLog,
+	}
+
+	// eagerly register/log account URI for GTS or when wildcard zones are configured
+	startupBases := config.WildcardBases()
+	if len(startupBases) > 0 {
+		persistMgr.LogWildcardInstructions(context.Background(), startupBases)
+	} else if profile.requiresEAB {
+		if uri, err := persistMgr.EnsureAccount(context.Background()); err != nil {
+			log.Printf("warning: ACME account check failed: %v", err)
+		} else {
+			log.Printf("acme account ready (ca=%s uri=%s)", profile.name, uri)
+		}
+	}
+
+	// listen to SIGHUP for config changes
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, syscall.SIGHUP)
+	go func() {
+		for range c {
+			err := config.Read(*flagConfig)
+			if err != nil {
+				log.Printf("could not reload config: %v", err)
+				continue
+			}
+			persistMgr.LogWildcardInstructions(context.Background(), config.WildcardBases())
+		}
+	}()
+
+	// setup normal certManager sharing the same CA client and account key
+	certManager := autocert.Manager{
+		Prompt:                 autocert.AcceptTOS,
+		HostPolicy:             hostPolicy,
+		Email:                  *flagEmail,
+		Cache:                  cache,
+		Client:                 acmeClient,
+		ExternalAccountBinding: eab,
+	}
+
+	// configure tlsConfig to allow self-signed on "localhost" and dns-persist-01 wildcards
 	tlsConfig := certManager.TLSConfig()
 	getCertificate := tlsConfig.GetCertificate
 	tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -198,6 +257,10 @@ func main() {
 		}
 		if *flagLog {
 			log.Printf("tls init %+v", hello)
+		}
+		if hc, ok := config.For(hello.ServerName); ok && hc.wildcardBase != "" {
+			// fail closed for wildcard zones so private hostnames are never leaked via http-01
+			return persistMgr.Certificate(hello.Context(), hc.wildcardBase)
 		}
 		return getCertificate(hello)
 	}
@@ -235,7 +298,7 @@ func applySnapConfig() {
 	if os.Getenv("SNAP") == "" {
 		return
 	}
-	keys := []string{"http-port", "https-port", "email", "log", "hsts", "timeout"}
+	keys := []string{"http-port", "https-port", "ca", "eab-kid", "eab-hmac", "email", "log", "hsts", "timeout"}
 	for _, key := range keys {
 		out, err := exec.Command("snapctl", "get", key).Output()
 		if err != nil {
@@ -261,7 +324,7 @@ func normalizeAddr(addr string) string {
 }
 
 // dropPrivileges switches the current process to the specified system user.
-func dropPrivileges(username, cacheDir string) error {
+func dropPrivileges(username, rootCacheDir, caCacheDir string) error {
 	if username == "" {
 		return nil
 	}
@@ -278,9 +341,13 @@ func dropPrivileges(username, cacheDir string) error {
 		return err
 	}
 
-	if cacheDir != "" {
-		err = prepareCacheDir(cacheDir, uid, gid)
-		if err != nil {
+	if caCacheDir != "" {
+		if err := os.MkdirAll(caCacheDir, 0700); err != nil {
+			return err
+		}
+	}
+	if rootCacheDir != "" {
+		if err := prepareCacheDir(rootCacheDir, uid, gid); err != nil {
 			return err
 		}
 	}
@@ -298,7 +365,7 @@ func dropPrivileges(username, cacheDir string) error {
 	return nil
 }
 
-// prepareCacheDir ensures the cache directory and its existing entries are owned by uid and gid.
+// prepareCacheDir recursively ensures the cache directory and all entries are owned by uid and gid.
 func prepareCacheDir(cacheDir string, uid, gid int) error {
 	if err := os.MkdirAll(cacheDir, 0700); err != nil {
 		return err
@@ -312,8 +379,14 @@ func prepareCacheDir(cacheDir string, uid, gid int) error {
 		return err
 	}
 	for _, entry := range entries {
-		err = os.Chown(path.Join(cacheDir, entry.Name()), uid, gid)
-		if err != nil {
+		child := path.Join(cacheDir, entry.Name())
+		if entry.IsDir() {
+			if err := prepareCacheDir(child, uid, gid); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.Chown(child, uid, gid); err != nil {
 			return err
 		}
 	}

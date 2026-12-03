@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -18,6 +19,7 @@ type hostConfig struct {
 	target       string
 	redirect     string
 	redirectPath bool
+	wildcardBase string
 	auth         bool
 	username     string
 	password     string
@@ -43,10 +45,11 @@ func (hc *hostConfig) RedirectURL(r *http.Request) string {
 }
 
 type configHolder struct {
-	lock        sync.RWMutex
-	configFixed map[string]*hostConfig
-	configMatch []func(string) *hostConfig
-	transport   *http.Transport
+	lock          sync.RWMutex
+	configFixed   map[string]*hostConfig
+	configMatch   []func(string) *hostConfig
+	wildcardBases []string
+	transport     *http.Transport
 }
 
 func (ch *configHolder) For(host string) (*hostConfig, bool) {
@@ -68,16 +71,27 @@ func (ch *configHolder) For(host string) (*hostConfig, bool) {
 	return nil, false
 }
 
+// WildcardBases returns the sorted base domains that require wildcard certificates.
+func (ch *configHolder) WildcardBases() (bases []string) {
+	ch.lock.RLock()
+	defer ch.lock.RUnlock()
+	return append([]string(nil), ch.wildcardBases...)
+}
+
 func (ch *configHolder) Read(f string) error {
 	b, err := os.ReadFile(f)
 	if err != nil {
 		return err
 	}
 
-	var suffix string
+	var (
+		suffix       string
+		wildcardBase string
+	)
 
 	configFixed := make(map[string]*hostConfig)
 	configMatch := make([]func(string) *hostConfig, 0)
+	wildcardSet := make(map[string]struct{})
 
 	lines := bytes.Split(b, []byte("\n"))
 	for _, line := range lines {
@@ -90,15 +104,10 @@ func (ch *configHolder) Read(f string) error {
 			continue
 		}
 
-		// line like ".foo.bar.com", start new hostname group
-		if len(fields) == 1 && fields[0][0] == '.' {
-			suffix = string(fields[0])
-			if suffix == "." {
-				suffix = ""
-				log.Printf("config- reset suffix")
-			} else {
-				log.Printf("config- found suffix: %s", suffix)
-			}
+		// line like ".foo.bar.com" or "*.foo.bar.com", start new hostname group
+		if newSuffix, newWildcard, isGroup := parseSuffixGroup(fields); isGroup {
+			suffix = newSuffix
+			wildcardBase = newWildcard
 			continue
 		}
 
@@ -107,9 +116,13 @@ func (ch *configHolder) Read(f string) error {
 			continue
 		}
 
-		hc, qualified, ok := ch.parseEntry(fields, suffix)
+		hc, qualified, ok := ch.parseEntry(fields, suffix, wildcardBase)
 		if !ok {
 			continue
+		}
+
+		if hc.wildcardBase != "" {
+			wildcardSet[hc.wildcardBase] = struct{}{}
 		}
 
 		if !strings.ContainsAny(qualified, "*?") {
@@ -129,25 +142,76 @@ func (ch *configHolder) Read(f string) error {
 		log.Printf("config- matched: %s => %s", qualified, hc.target)
 	}
 
+	wildcardBases := make([]string, 0, len(wildcardSet))
+	for base := range wildcardSet {
+		wildcardBases = append(wildcardBases, base)
+	}
+	slices.Sort(wildcardBases)
+
 	ch.lock.Lock()
 	ch.configFixed = configFixed
 	ch.configMatch = configMatch
+	ch.wildcardBases = wildcardBases
 	ch.lock.Unlock()
 
-	log.Printf("config- DONE, %d valid entries", len(configFixed)+len(configMatch))
+	log.Printf("config- DONE, %d valid entries (%d wildcard zones)", len(configFixed)+len(configMatch), len(wildcardBases))
 
 	return nil
 }
 
+// parseSuffixGroup checks whether fields defines a ".domain", ".", or "*.domain" suffix header.
+func parseSuffixGroup(fields [][]byte) (suffix, wildcardBase string, isGroup bool) {
+	if len(fields) != 1 {
+		return "", "", false
+	}
+	first := string(fields[0])
+	if first == "." {
+		log.Printf("config- reset suffix")
+		return "", "", true
+	}
+	if strings.HasPrefix(first, ".") {
+		log.Printf("config- found suffix: %s", first)
+		return first, "", true
+	}
+	if strings.HasPrefix(first, "*.") {
+		base := strings.TrimPrefix(first, "*.")
+		if !isValidDomain(base) || !strings.Contains(base, ".") || strings.ContainsAny(base, "*?") {
+			log.Printf("config- skipping invalid wildcard suffix: %s", first)
+			return "", "", true
+		}
+		log.Printf("config- found wildcard suffix: *.%s", base)
+		return "." + base, base, true
+	}
+	return "", "", false
+}
+
 // parseEntry constructs a hostConfig from a tokenized config line.
-func (ch *configHolder) parseEntry(fields [][]byte, suffix string) (hc *hostConfig, qualified string, ok bool) {
-	qualified = string(fields[0]) + suffix
+func (ch *configHolder) parseEntry(fields [][]byte, suffix, wildcardBase string) (hc *hostConfig, qualified string, ok bool) {
+	prefix := string(fields[0])
+	if wildcardBase != "" && strings.Contains(prefix, ".") {
+		log.Printf("config- warning: skipping %s under *.%s (multi-level hostnames are invalid under a wildcard suffix)", prefix, wildcardBase)
+		return nil, "", false
+	}
+
+	qualified = prefix + suffix
 	if !isValidDomain(qualified) {
 		log.Printf("config- skipping invalid domain: %s", qualified)
 		return nil, "", false
 	}
 
-	hc = &hostConfig{}
+	// inline "*.domain target" rules also use a wildcard certificate
+	if suffix == "" && strings.HasPrefix(prefix, "*.") {
+		base := strings.TrimPrefix(prefix, "*.")
+		if !strings.Contains(base, ".") || strings.ContainsAny(base, "*?") {
+			log.Printf("config- warning: skipping invalid wildcard rule: %s", prefix)
+			return nil, "", false
+		}
+		wildcardBase = base
+	}
+
+	hc = &hostConfig{
+		wildcardBase: wildcardBase,
+	}
 	if len(fields) > 2 {
 		parts := bytes.SplitN(fields[2], []byte{byte(':')}, 2)
 		hc.username = string(parts[0])

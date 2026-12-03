@@ -36,16 +36,22 @@ Either way, it should be authored like this:
     old.example.com       https://new.example.com                    # preserves path & query
     docs.example.com      https://github.com/samthor/https-forward   # redirects to fixed URL
    
-    # Specify host with '.' to suffix all following
+    # Specify host with '.' to suffix all following (per-host certificates)
     .example.com
     test                  localhost:9000
     under-example         any-hostname-here.com:9000
-    
+    *                     localhost:9003             # catch-all glob using per-host certs
+
+    # Specify host with '*.' to suffix all following using a wildcard certificate (via dns-persist-01)
+    *.private.example.com
+    secret-app            localhost:8096
+    *                     localhost:9001
+
     # Clear the current suffix with a single "." (otherwise below would be "*.example.com.example.com")
     .
 
-    # You can include ? or * to glob-match domain parts (this does NOT match "-")
-    *.example.com         localhost:9000
+    # Inline '*.domain' rules also use a wildcard cert; partial globs ('?'/'*') use per-host certs
+    *.other.example.com   localhost:9000
     test-v?*.example.com  localhost:9999    # matches "test-v1", "test-v100", but NOT "test-v" or "test-vx-123"
 
     # serves a blank dummy page (but generate https cert, perhaps as a placeholder)
@@ -63,7 +69,45 @@ When installed via Snap, you can configure flags using `sudo snap set https-forw
 ```bash
 sudo snap set https-forward http-port=":80" https-port=":443"
 sudo snap set https-forward log="true" email="you@example.com"
+sudo snap set https-forward ca="gts" eab-kid="<kid>" eab-hmac="<b64-hmac>"
 ```
+
+## Wildcard Certificates (`*.example.com`) & Google Trust Services (`dns-persist-01`)
+
+By default (`-ca=letsencrypt`), `https-forward` uses Let's Encrypt with per-host `http-01` / `tls-alpn-01` certificates. Because public CAs log issued certificates to public **Certificate Transparency (CT) logs**, individual subdomains (`secret.example.com`) become publicly visible.
+
+To obtain a single **wildcard certificate** (`*.example.com`) without exposing DNS API keys or running a DNS server, `https-forward` supports the ACME **`dns-persist-01`** challenge using a single static DNS `TXT` record. **Google Trust Services (`-ca=gts`)** is free and supports `dns-persist-01` in production today (Let's Encrypt can also be tested via `-ca=letsencrypt-staging`, and will work automatically once enabled in Let's Encrypt production).
+
+### Setup Steps (Google Trust Services)
+
+1. **Generate one-time free EAB credentials** in Google Cloud:
+   ```bash
+   gcloud services enable publicca.googleapis.com
+   gcloud publicca external-account-keys create
+   ```
+2. **Switch `https-forward` to GTS** (via Snap or CLI flags):
+   ```bash
+   sudo snap set https-forward ca=gts eab-kid="<keyId>" eab-hmac="<b64MacKey>"
+   ```
+   *(After initial account registration succeeds, the GTS account key is saved in cache and `eab-kid`/`eab-hmac` are no longer needed for renewals.)*
+3. **Add a `*.domain` wildcard suffix group (or inline `*.domain target` rule)** in `/var/snap/https-forward/common/config`:
+   ```text
+   *.example.com
+   jellyfin    localhost:8096
+   *           localhost:9000
+   ```
+   - Multi-level hostnames (like `foo.bar` under `*.example.com`) are invalid for single-level wildcards and will be warned and skipped.
+   - To match arbitrary subdomains with *per-host* `http-01` certs instead of a wildcard cert, place `* localhost:9000` under a `.example.com` suffix (without `*.`).
+   - Wildcard entries fail closed if `dns-persist-01` fails, so private subdomains are never leaked to CT logs via `http-01`.
+4. **Restart and copy the static DNS `TXT` record from logs:**
+   ```bash
+   sudo snap restart https-forward
+   sudo journalctl -u snap.https-forward.https-forward -n 30 --no-pager
+   ```
+   `https-forward` logs the exact static record to create once in your DNS provider:
+   ```text
+   _validation-persist.example.com.  IN  TXT  "pki.goog; accounturi=https://dv.acme-v02.api.pki.goog/account/<id>; policy=wildcard"
+   ```
 
 ## Notes
 
