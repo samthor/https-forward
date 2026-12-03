@@ -45,30 +45,43 @@ func (hc *hostConfig) RedirectURL(r *http.Request) string {
 }
 
 type configHolder struct {
-	lock          sync.RWMutex
-	configFixed   map[string]*hostConfig
-	configMatch   []func(string) *hostConfig
-	wildcardBases []string
-	transport     *http.Transport
+	lock             sync.RWMutex
+	configFixed      map[string]*hostConfig
+	configMatch      []func(string) *hostConfig
+	wildcardBases    []string
+	wildcardBaseSet  map[string]*hostConfig
+	wildcardFallback bool
+	transport        *http.Transport
 }
 
 func (ch *configHolder) For(host string) (*hostConfig, bool) {
 	ch.lock.RLock()
 	defer ch.lock.RUnlock()
 
-	out, ok := ch.configFixed[host]
-	if ok {
+	if out, ok := ch.configFixed[host]; ok {
 		return out, true
 	}
 
 	for _, m := range ch.configMatch {
-		config := m(host)
-		if config != nil {
+		if config := m(host); config != nil {
 			return config, true
 		}
 	}
 
+	if ch.wildcardFallback {
+		return ch.matchWildcardFallback(host)
+	}
 	return nil, false
+}
+
+// matchWildcardFallback matches any single-level subdomain of an active *.domain wildcard zone.
+func (ch *configHolder) matchWildcardFallback(host string) (hc *hostConfig, ok bool) {
+	label, base, hasDot := strings.Cut(host, ".")
+	if !hasDot || !isValidLabel(label) {
+		return nil, false
+	}
+	hc, ok = ch.wildcardBaseSet[base]
+	return hc, ok
 }
 
 // WildcardBases returns the sorted base domains that require wildcard certificates.
@@ -91,7 +104,7 @@ func (ch *configHolder) Read(f string) error {
 
 	configFixed := make(map[string]*hostConfig)
 	configMatch := make([]func(string) *hostConfig, 0)
-	wildcardSet := make(map[string]struct{})
+	wildcardBaseSet := make(map[string]*hostConfig)
 
 	lines := bytes.Split(b, []byte("\n"))
 	for _, line := range lines {
@@ -108,6 +121,9 @@ func (ch *configHolder) Read(f string) error {
 		if newSuffix, newWildcard, isGroup := parseSuffixGroup(fields); isGroup {
 			suffix = newSuffix
 			wildcardBase = newWildcard
+			if newWildcard != "" {
+				wildcardBaseSet[newWildcard] = &hostConfig{wildcardBase: newWildcard}
+			}
 			continue
 		}
 
@@ -122,7 +138,7 @@ func (ch *configHolder) Read(f string) error {
 		}
 
 		if hc.wildcardBase != "" {
-			wildcardSet[hc.wildcardBase] = struct{}{}
+			wildcardBaseSet[hc.wildcardBase] = &hostConfig{wildcardBase: hc.wildcardBase}
 		}
 
 		if !strings.ContainsAny(qualified, "*?") {
@@ -142,8 +158,8 @@ func (ch *configHolder) Read(f string) error {
 		log.Printf("config- matched: %s => %s", qualified, hc.target)
 	}
 
-	wildcardBases := make([]string, 0, len(wildcardSet))
-	for base := range wildcardSet {
+	wildcardBases := make([]string, 0, len(wildcardBaseSet))
+	for base := range wildcardBaseSet {
 		wildcardBases = append(wildcardBases, base)
 	}
 	slices.Sort(wildcardBases)
@@ -152,6 +168,7 @@ func (ch *configHolder) Read(f string) error {
 	ch.configFixed = configFixed
 	ch.configMatch = configMatch
 	ch.wildcardBases = wildcardBases
+	ch.wildcardBaseSet = wildcardBaseSet
 	ch.lock.Unlock()
 
 	log.Printf("config- DONE, %d valid entries (%d wildcard zones)", len(configFixed)+len(configMatch), len(wildcardBases))
@@ -244,6 +261,18 @@ func isRedirectTarget(target string) bool {
 	return strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "http://")
 }
 
+// isValidLabel reports whether label is a non-empty single DNS hostname label.
+func isValidLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	index := strings.IndexFunc(label, func(r rune) bool {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-'
+		return !ok
+	})
+	return index == -1
+}
+
 // Checks domain for validity. Allows * and ? for globbing.
 func isValidDomain(q string) bool {
 	index := strings.IndexFunc(q, func(r rune) bool {
@@ -272,38 +301,5 @@ func buildMatch(q string) func(string) bool {
 
 	return func(check string) bool {
 		return r.MatchString(check)
-	}
-}
-
-func buildProxy(target string, auth bool, transport http.RoundTripper) *httputil.ReverseProxy {
-	return &httputil.ReverseProxy{
-		Transport: transport,
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetXForwarded()
-			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
-
-			forwardParts := []string{
-				"proto=https",
-				fmt.Sprintf("host=%s", pr.In.Host),
-			}
-			if pr.In.RemoteAddr != "" {
-				isV6 := !strings.Contains(pr.In.RemoteAddr, ".")
-				if isV6 {
-					forwardParts = append(forwardParts, fmt.Sprintf("for=%q", pr.In.RemoteAddr))
-				} else {
-					forwardParts = append(forwardParts, fmt.Sprintf("for=%s", pr.In.RemoteAddr))
-				}
-			}
-			pr.Out.Header.Set("Forwarded", strings.Join(forwardParts, ";"))
-
-			if auth {
-				// if we use auth, don't pass on Authorization header
-				pr.Out.Header.Del("Authorization")
-			}
-
-			pr.Out.Host = target
-			pr.Out.URL.Scheme = "http"
-			pr.Out.URL.Host = target
-		},
 	}
 }

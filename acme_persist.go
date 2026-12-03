@@ -1,20 +1,15 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"strings"
 	"sync"
 	"time"
@@ -24,146 +19,8 @@ import (
 )
 
 const (
-	persistLabelPrefix  = "_validation-persist."
-	wildcardCachePrefix = "_wildcard_."
-	accountKeyCacheName = "acme_account+key"
-	certRenewBefore     = 30 * 24 * time.Hour
-	issueFailCooldown   = 30 * time.Second
+	issueFailCooldown = 30 * time.Second
 )
-
-// caProfile describes an ACME certificate authority endpoint and its cache layout.
-type caProfile struct {
-	name         string
-	directoryURL string
-	issuerDomain string
-	cacheSubdir  string
-	requiresEAB  bool
-}
-
-// resolveCAProfile maps a -ca flag value to a supported CA profile.
-func resolveCAProfile(name string) (profile caProfile, err error) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "", "letsencrypt", "le":
-		return caProfile{
-			name:         "letsencrypt",
-			directoryURL: acme.LetsEncryptURL,
-			issuerDomain: "letsencrypt.org",
-		}, nil
-	case "letsencrypt-staging", "le-staging":
-		return caProfile{
-			name:         "letsencrypt-staging",
-			directoryURL: "https://acme-staging-v02.api.letsencrypt.org/directory",
-			issuerDomain: "letsencrypt.org",
-			cacheSubdir:  "le-staging",
-		}, nil
-	case "gts", "google":
-		return caProfile{
-			name:         "gts",
-			directoryURL: "https://dv.acme-v02.api.pki.goog/directory",
-			issuerDomain: "pki.goog",
-			cacheSubdir:  "gts",
-			requiresEAB:  true,
-		}, nil
-	default:
-		return caProfile{}, fmt.Errorf("unknown -ca %q (expected letsencrypt, gts, or letsencrypt-staging)", name)
-	}
-}
-
-// decodeEAB builds an acme.ExternalAccountBinding from flag values if provided.
-func decodeEAB(kid, hmacStr string) (eab *acme.ExternalAccountBinding, err error) {
-	kid = strings.TrimSpace(kid)
-	hmacStr = strings.TrimSpace(hmacStr)
-	if kid == "" && hmacStr == "" {
-		return nil, nil
-	}
-	if kid == "" || hmacStr == "" {
-		return nil, errors.New("both -eab-kid and -eab-hmac must be set together")
-	}
-
-	key, err := decodeBase64Flexible(hmacStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid -eab-hmac base64 value: %w", err)
-	}
-	return &acme.ExternalAccountBinding{
-		KID: kid,
-		Key: key,
-	}, nil
-}
-
-// decodeBase64Flexible decodes standard or URL-safe base64 with or without padding.
-func decodeBase64Flexible(s string) (out []byte, err error) {
-	encodings := []*base64.Encoding{
-		base64.RawURLEncoding,
-		base64.URLEncoding,
-		base64.RawStdEncoding,
-		base64.StdEncoding,
-	}
-	for _, enc := range encodings {
-		out, err = enc.DecodeString(s)
-		if err == nil {
-			return out, nil
-		}
-	}
-	return nil, err
-}
-
-// loadOrCreateAccountKey loads the ACME account key from cache or generates a new ECDSA P-256 key.
-func loadOrCreateAccountKey(ctx context.Context, cache autocert.Cache) (signer crypto.Signer, err error) {
-	if cache != nil {
-		data, err := cache.Get(ctx, accountKeyCacheName)
-		if err == nil {
-			signer, err = parsePrivateKeyPEM(data)
-			if err == nil {
-				return signer, nil
-			}
-			log.Printf("warning: could not parse cached account key, generating new one: %v", err)
-		}
-	}
-
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	if cache != nil {
-		der, err := x509.MarshalECPrivateKey(key)
-		if err != nil {
-			return nil, err
-		}
-		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
-		if err := cache.Put(ctx, accountKeyCacheName, pemBytes); err != nil {
-			return nil, fmt.Errorf("could not save account key to cache: %w", err)
-		}
-	}
-	return key, nil
-}
-
-// parsePrivateKeyPEM decodes an EC, PKCS8, or RSA private key from PEM bytes.
-func parsePrivateKeyPEM(data []byte) (signer crypto.Signer, err error) {
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, errors.New("no PEM block found")
-	}
-	if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
-		return key, nil
-	}
-	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-		return key, nil
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	signer, ok := parsed.(crypto.Signer)
-	if !ok {
-		return nil, errors.New("parsed PKCS8 key does not implement crypto.Signer")
-	}
-	return signer, nil
-}
-
-// persistTXTValue formats the static dns-persist-01 TXT value for wildcard authorization.
-func persistTXTValue(issuerDomain, accountURI string) string {
-	return fmt.Sprintf("%s; accounturi=%s; policy=wildcard", issuerDomain, accountURI)
-}
 
 type flightCall struct {
 	done chan struct{}
@@ -263,32 +120,6 @@ func (pm *persistManager) LogWildcardInstructions(ctx context.Context, bases []s
 	}
 }
 
-// hasPersistTXT checks whether DNS currently publishes a matching persistent validation record.
-func hasPersistTXT(ctx context.Context, recordName, issuerDomain, acctURI string) bool {
-	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	records, err := net.DefaultResolver.LookupTXT(lookupCtx, recordName)
-	if err != nil {
-		return false
-	}
-	for _, rec := range records {
-		if matchesPersistTXT(rec, issuerDomain, acctURI) {
-			return true
-		}
-	}
-	return false
-}
-
-// matchesPersistTXT checks whether a DNS TXT value authorizes issuerDomain, acctURI, and wildcards.
-func matchesPersistTXT(value, issuerDomain, acctURI string) bool {
-	lower := strings.ToLower(value)
-	hasIssuer := strings.Contains(lower, strings.ToLower(issuerDomain))
-	hasAccount := strings.Contains(value, "accounturi="+acctURI)
-	hasWildcard := strings.Contains(lower, "policy=wildcard")
-	return hasIssuer && hasAccount && hasWildcard
-}
-
 // Certificate returns a valid wildcard certificate for *.baseDomain.
 func (pm *persistManager) Certificate(ctx context.Context, baseDomain string) (cert *tls.Certificate, err error) {
 	baseDomain = strings.ToLower(strings.TrimSuffix(baseDomain, "."))
@@ -345,18 +176,11 @@ func (pm *persistManager) beginFlight(baseDomain string) (flight *flightCall, ow
 
 // loadOrIssue loads a cached wildcard certificate from disk or issues a new one via dns-persist-01.
 func (pm *persistManager) loadOrIssue(ctx context.Context, baseDomain string) (cert *tls.Certificate, err error) {
-	cacheKey := wildcardCachePrefix + baseDomain
-	if pm.cache != nil {
-		data, err := pm.cache.Get(ctx, cacheKey)
-		if err == nil {
-			cached, err := parsePEMCert(data)
-			if err == nil && isCertFresh(cached) {
-				if pm.logReq {
-					log.Printf("loaded cached wildcard cert for *.%s (expires %v)", baseDomain, cached.Leaf.NotAfter)
-				}
-				return cached, nil
-			}
+	if cached, ok := loadCachedWildcardCert(ctx, pm.cache, baseDomain); ok {
+		if pm.logReq {
+			log.Printf("loaded cached wildcard cert for *.%s (expires %v)", baseDomain, cached.Leaf.NotAfter)
 		}
+		return cached, nil
 	}
 
 	acctURI, err := pm.EnsureAccount(ctx)
@@ -372,10 +196,8 @@ func (pm *persistManager) loadOrIssue(ctx context.Context, baseDomain string) (c
 			baseDomain, persistLabelPrefix+baseDomain, expected, err)
 	}
 
-	if pm.cache != nil {
-		if err := pm.cache.Put(ctx, cacheKey, pemData); err != nil {
-			log.Printf("warning: could not cache wildcard cert for *.%s: %v", baseDomain, err)
-		}
+	if err := saveCachedWildcardCert(ctx, pm.cache, baseDomain, pemData); err != nil {
+		log.Printf("warning: could not cache wildcard cert for *.%s: %v", baseDomain, err)
 	}
 	log.Printf("successfully issued wildcard certificate for *.%s (expires %v)", baseDomain, cert.Leaf.NotAfter)
 	return cert, nil
@@ -473,47 +295,4 @@ func (pm *persistManager) solvePersistAuthz(ctx context.Context, baseDomain, aut
 	}
 	_, err = pm.client.WaitAuthorization(ctx, authz.URI)
 	return err
-}
-
-// encodePEMCert encodes an ECDSA private key and DER certificate chain into a single PEM bundle.
-func encodePEMCert(key *ecdsa.PrivateKey, derChain [][]byte) (pemData []byte, err error) {
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	if err := pem.Encode(&buf, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); err != nil {
-		return nil, err
-	}
-	for _, der := range derChain {
-		if err := pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
-			return nil, err
-		}
-	}
-	return buf.Bytes(), nil
-}
-
-// parsePEMCert decodes a PEM bundle containing a private key and certificate chain.
-func parsePEMCert(data []byte) (cert *tls.Certificate, err error) {
-	pair, err := tls.X509KeyPair(data, data)
-	if err != nil {
-		return nil, err
-	}
-	if len(pair.Certificate) == 0 {
-		return nil, errors.New("empty certificate chain")
-	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return nil, err
-	}
-	pair.Leaf = leaf
-	return &pair, nil
-}
-
-// isCertFresh reports whether cert is non-nil and valid for at least certRenewBefore.
-func isCertFresh(cert *tls.Certificate) bool {
-	if cert == nil || cert.Leaf == nil {
-		return false
-	}
-	return time.Now().Add(certRenewBefore).Before(cert.Leaf.NotAfter)
 }

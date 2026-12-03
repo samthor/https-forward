@@ -97,6 +97,7 @@ To obtain a single **wildcard certificate** (`*.example.com`) without exposing D
    *           localhost:9000
    ```
    - Multi-level hostnames (like `foo.bar` under `*.example.com`) are invalid for single-level wildcards and will be warned and skipped.
+   - Pass `-wildcard-fallback` (or `sudo snap set https-forward wildcard-fallback=true`) to also serve the fallback page / `404` over the wildcard cert for any unmatched single-level subdomain under a configured `*.example.com` zone (e.g., `anything.example.com`) so probing doesn't reveal which subdomains are active.
    - To match arbitrary subdomains with *per-host* `http-01` certs instead of a wildcard cert, place `* localhost:9000` under a `.example.com` suffix (without `*.`).
    - Wildcard entries fail closed if `dns-persist-01` fails, so private subdomains are never leaked to CT logs via `http-01`.
 4. **Restart and copy the required static DNS `TXT` record from the logs:**

@@ -3,18 +3,15 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
-	"os/user"
 	"path"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -23,15 +20,16 @@ import (
 )
 
 var (
-	flagHSTS      = flag.Duration("hsts", time.Hour*24, "duration for HSTS header")
-	flagTimeout   = flag.Duration("timeout", time.Minute, "timeout for proxied hosts")
-	flagLog       = flag.Bool("log", false, "set to log all network requests")
-	flagEmail     = flag.String("email", "", "email to provide to autocert")
-	flagHTTPPort  = flag.String("http-port", ":http", "address or port for HTTP server")
-	flagHTTPSPort = flag.String("https-port", ":https", "address or port for HTTPS server")
-	flagCA        = flag.String("ca", "letsencrypt", "ACME CA to use: letsencrypt, gts, or letsencrypt-staging")
-	flagEABKID    = flag.String("eab-kid", "", "ACME External Account Binding key ID (for initial GTS registration)")
-	flagEABHMAC   = flag.String("eab-hmac", "", "ACME External Account Binding base64 HMAC key (for initial GTS registration)")
+	flagHSTS             = flag.Duration("hsts", time.Hour*24, "duration for HSTS header")
+	flagTimeout          = flag.Duration("timeout", time.Minute, "timeout for proxied hosts")
+	flagLog              = flag.Bool("log", false, "set to log all network requests")
+	flagEmail            = flag.String("email", "", "email to provide to autocert")
+	flagHTTPPort         = flag.String("http-port", ":http", "address or port for HTTP server")
+	flagHTTPSPort        = flag.String("https-port", ":https", "address or port for HTTPS server")
+	flagCA               = flag.String("ca", "letsencrypt", "ACME CA to use: letsencrypt, gts, or letsencrypt-staging")
+	flagEABKID           = flag.String("eab-kid", "", "ACME External Account Binding key ID (for initial GTS registration)")
+	flagEABHMAC          = flag.String("eab-hmac", "", "ACME External Account Binding base64 HMAC key (for initial GTS registration)")
+	flagWildcardFallback = flag.Bool("wildcard-fallback", false, "serve fallback page/404 for unmatched single-level hosts under *.domain wildcards")
 )
 
 func main() {
@@ -66,138 +64,67 @@ func main() {
 	applySnapConfig()
 	flag.Parse()
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, *flagConfig, *flagCache, *flagUser); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run initializes listeners, drops privileges, sets up ACME/TLS, and serves HTTP and HTTPS until ctx ends.
+func run(ctx context.Context, configPath, rootCacheDir, username string) error {
 	profile, err := resolveCAProfile(*flagCA)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 	eab, err := decodeEAB(*flagEABKID, *flagEABHMAC)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	httpAddr := normalizeAddr(*flagHTTPPort)
 	httpsAddr := normalizeAddr(*flagHTTPSPort)
-	caCacheDir := *flagCache
-	if caCacheDir != "" && profile.cacheSubdir != "" {
-		caCacheDir = path.Join(caCacheDir, profile.cacheSubdir)
-	}
+	caCacheDir := resolveCacheDir(rootCacheDir, profile)
 
-	log.Printf("config=%v, cache=%v, ca=%v, user=%v, http=%v, https=%v",
-		*flagConfig, caCacheDir, profile.name, *flagUser, httpAddr, httpsAddr)
+	log.Printf("config=%v, cache=%v, ca=%v, user=%v, http=%v, https=%v, wildcard-fallback=%v",
+		configPath, caCacheDir, profile.name, username, httpAddr, httpsAddr, *flagWildcardFallback)
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = *flagTimeout
 
 	config := &configHolder{
-		transport: transport,
+		wildcardFallback: *flagWildcardFallback,
+		transport:        transport,
 	}
-	err = config.Read(*flagConfig)
-	if err != nil {
-		log.Fatalf("could not read config: %v", err)
-	}
-
-	hostPolicy := func(c context.Context, host string) error {
-		hc, ok := config.For(host)
-		if !ok {
-			return fmt.Errorf("disallowing host: %v", host)
-		}
-		if hc.wildcardBase != "" {
-			// prevent direct http-01/tls-alpn-01 cert issuance from leaking wildcard hostnames
-			return fmt.Errorf("disallowing direct cert for wildcard host: %v", host)
-		}
-		if *flagLog {
-			log.Printf("allowing host: %v", host)
-		}
-		return nil
-	}
-
-	hostRouter := func(w http.ResponseWriter, r *http.Request) {
-		if *flagLog {
-			log.Printf("req: https://%v%v (remote=%v)", r.Host, r.URL.Path, r.RemoteAddr)
-		}
-
-		host := stripPort(r.Host)
-		hc, ok := config.For(host)
-		if !ok {
-			if *flagLog {
-				log.Printf("bad host lookup: %v", host)
-			}
-
-			// should never get here: SSL cert should not be generated
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-		// set https-only
-		sec := int((*flagHSTS).Seconds())
-		w.Header().Set("Strict-Transport-Security", fmt.Sprintf("max-age=%d; includeSubDomains", sec))
-
-		// auth if needed
-		if hc.auth {
-			username, password, ok := r.BasicAuth()
-			if !ok || !hc.Allow(username, password) {
-				v := fmt.Sprintf("Basic realm=%q", host)
-				w.Header().Set("WWW-Authenticate", v)
-				http.Error(w, "", http.StatusUnauthorized)
-				return
-			}
-		}
-
-		// redirect if configured
-		if hc.redirect != "" {
-			http.Redirect(w, r, hc.RedirectURL(r), http.StatusFound)
-			return
-		}
-
-		// success
-		if hc.proxy != nil {
-			hc.proxy.ServeHTTP(w, r)
-			return
-		}
-
-		// top-level domains don't do anything
-		if r.URL.Path == "/" && strings.Contains(r.Header.Get("Accept"), "text/html") {
-			fmt.Fprintf(w, `<!DOCTYPE html>
-<html>
-<head>
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="google" value="notranslate" />
-</head>
-<body>
-<div align="center"><code>¯\_(ツ)_/¯</code></div>
-<!-- powered by https://github.com/samthor/https-forward -->
-</body>`)
-		} else {
-			w.WriteHeader(http.StatusNotFound)
-		}
+	if err := config.Read(configPath); err != nil {
+		return fmt.Errorf("could not read config: %w", err)
 	}
 
 	httpListener, err := net.Listen("tcp", httpAddr)
 	if err != nil {
-		log.Fatalf("could not listen on %s: %v", httpAddr, err)
+		return fmt.Errorf("could not listen on %s: %w", httpAddr, err)
 	}
+	defer httpListener.Close()
+
 	httpsListener, err := net.Listen("tcp", httpsAddr)
 	if err != nil {
-		log.Fatalf("could not listen on %s: %v", httpsAddr, err)
+		return fmt.Errorf("could not listen on %s: %w", httpsAddr, err)
+	}
+	defer httpsListener.Close()
+
+	if err := dropPrivileges(username, rootCacheDir); err != nil {
+		return fmt.Errorf("could not drop privileges: %w", err)
 	}
 
-	err = dropPrivileges(*flagUser, *flagCache)
+	cache, err := openCertCache(caCacheDir)
 	if err != nil {
-		log.Fatalf("could not drop privileges: %v", err)
+		return err
 	}
 
-	var cache autocert.Cache
-	if caCacheDir != "" {
-		// create CA cache subdirectory after dropping privileges so it is owned by the runtime user
-		if err := os.MkdirAll(caCacheDir, 0700); err != nil {
-			log.Fatalf("could not create cache directory %s: %v", caCacheDir, err)
-		}
-		cache = autocert.DirCache(caCacheDir)
-	}
-
-	acctKey, err := loadOrCreateAccountKey(context.Background(), cache)
+	acctKey, err := loadOrCreateAccountKey(ctx, cache)
 	if err != nil {
-		log.Fatalf("could not prepare ACME account key: %v", err)
+		return fmt.Errorf("could not prepare ACME account key: %w", err)
 	}
 	acmeClient := &acme.Client{
 		Key:          acctKey,
@@ -212,54 +139,90 @@ func main() {
 		email:   *flagEmail,
 		logReq:  *flagLog,
 	}
+	logStartupAccount(ctx, profile, config, persistMgr)
+	watchConfigReload(ctx, configPath, config, persistMgr)
 
-	// eagerly register/log account URI for GTS or when wildcard zones are configured
-	startupBases := config.WildcardBases()
-	if len(startupBases) > 0 {
-		persistMgr.LogWildcardInstructions(context.Background(), startupBases)
-	} else if profile.requiresEAB {
-		if uri, err := persistMgr.EnsureAccount(context.Background()); err != nil {
-			log.Printf("warning: ACME account check failed: %v", err)
-		} else {
-			log.Printf("acme account ready (ca=%s uri=%s)", profile.name, uri)
-		}
-	}
-
-	// listen to SIGHUP for config changes
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGHUP)
-	go func() {
-		for range c {
-			err := config.Read(*flagConfig)
-			if err != nil {
-				log.Printf("could not reload config: %v", err)
-				continue
-			}
-			persistMgr.LogWildcardInstructions(context.Background(), config.WildcardBases())
-		}
-	}()
-
-	// setup normal certManager sharing the same CA client and account key
-	certManager := autocert.Manager{
+	certManager := &autocert.Manager{
 		Prompt:                 autocert.AcceptTOS,
-		HostPolicy:             hostPolicy,
+		HostPolicy:             buildHostPolicy(config, *flagLog),
 		Email:                  *flagEmail,
 		Cache:                  cache,
 		Client:                 acmeClient,
 		ExternalAccountBinding: eab,
 	}
+	tlsConfig := buildTLSConfig(certManager, config, persistMgr, *flagLog)
 
-	// configure tlsConfig to allow self-signed on "localhost" and dns-persist-01 wildcards
+	return serveHTTPAndHTTPS(ctx, httpListener, httpsListener, certManager, tlsConfig, config)
+}
+
+// logStartupAccount eagerly checks account registration for GTS or configured wildcard zones.
+func logStartupAccount(ctx context.Context, profile caProfile, config *configHolder, persistMgr *persistManager) {
+	startupBases := config.WildcardBases()
+	if len(startupBases) > 0 {
+		persistMgr.LogWildcardInstructions(ctx, startupBases)
+		return
+	}
+	if !profile.requiresEAB {
+		return
+	}
+	if uri, err := persistMgr.EnsureAccount(ctx); err != nil {
+		log.Printf("warning: ACME account check failed: %v", err)
+	} else {
+		log.Printf("acme account ready (ca=%s uri=%s)", profile.name, uri)
+	}
+}
+
+// watchConfigReload reloads configPath whenever SIGHUP is received until ctx is cancelled.
+func watchConfigReload(ctx context.Context, configPath string, config *configHolder, persistMgr *persistManager) {
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, syscall.SIGHUP)
+	go func() {
+		defer signal.Stop(c)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c:
+				if err := config.Read(configPath); err != nil {
+					log.Printf("could not reload config: %v", err)
+					continue
+				}
+				persistMgr.LogWildcardInstructions(ctx, config.WildcardBases())
+			}
+		}
+	}()
+}
+
+// buildHostPolicy returns an autocert.HostPolicy that rejects unknown and wildcard-only hosts.
+func buildHostPolicy(config *configHolder, logReq bool) autocert.HostPolicy {
+	return func(ctx context.Context, host string) error {
+		hc, ok := config.For(host)
+		if !ok {
+			return fmt.Errorf("disallowing host: %v", host)
+		}
+		if hc.wildcardBase != "" {
+			// prevent direct http-01/tls-alpn-01 cert issuance from leaking wildcard hostnames
+			return fmt.Errorf("disallowing direct cert for wildcard host: %v", host)
+		}
+		if logReq {
+			log.Printf("allowing host: %v", host)
+		}
+		return nil
+	}
+}
+
+// buildTLSConfig wraps certManager's TLSConfig with localhost self-signed and dns-persist-01 wildcards.
+func buildTLSConfig(certManager *autocert.Manager, config *configHolder, persistMgr *persistManager, logReq bool) *tls.Config {
 	tlsConfig := certManager.TLSConfig()
 	getCertificate := tlsConfig.GetCertificate
 	tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if hello.ServerName == "localhost" {
-			if *flagLog {
+			if logReq {
 				log.Printf("using self-signed cert")
 			}
 			return &selfSignedCert, nil
 		}
-		if *flagLog {
+		if logReq {
 			log.Printf("tls init %+v", hello)
 		}
 		if hc, ok := config.For(hello.ServerName); ok && hc.wildcardBase != "" {
@@ -268,10 +231,15 @@ func main() {
 		}
 		return getCertificate(hello)
 	}
+	return tlsConfig
+}
 
-	// include certManager's HTTP in https?
-	server := &http.Server{
-		Handler:           certManager.HTTPHandler(http.HandlerFunc(hostRouter)),
+// serveHTTPAndHTTPS runs the HTTP redirect/ACME listener and HTTPS proxy listener until ctx or an error occurs.
+func serveHTTPAndHTTPS(ctx context.Context, httpListener, httpsListener net.Listener, certManager *autocert.Manager, tlsConfig *tls.Config, config *configHolder) error {
+	hostRouter := newHostRouter(config, *flagHSTS, *flagLog)
+
+	httpsServer := &http.Server{
+		Handler:           certManager.HTTPHandler(hostRouter),
 		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -279,123 +247,42 @@ func main() {
 
 	// must call this outside handler; _enables_ http-01
 	autocertHTTPHandler := certManager.HTTPHandler(nil) // automatically redirects
-	go func() {
-		var h http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+	httpServer := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if *flagLog {
 				log.Printf("http req: http://%v%v (remote=%v)", r.Host, r.URL.Path, r.RemoteAddr)
 			}
 			autocertHTTPHandler.ServeHTTP(w, r)
-		}
-		httpServer := &http.Server{
-			Handler:           h,
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       120 * time.Second,
-		}
-		log.Fatal(httpServer.Serve(httpListener))
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- httpServer.Serve(httpListener)
+	}()
+	go func() {
+		errCh <- httpsServer.ServeTLS(httpsListener, "", "")
 	}()
 
-	log.Fatal(server.ServeTLS(httpsListener, "", ""))
-}
-
-// applySnapConfig reads snap configuration values via snapctl when running inside a Snap.
-func applySnapConfig() {
-	if os.Getenv("SNAP") == "" {
-		return
-	}
-	keys := []string{"http-port", "https-port", "ca", "eab-kid", "eab-hmac", "email", "log", "hsts", "timeout"}
-	for _, key := range keys {
-		out, err := exec.Command("snapctl", "get", key).Output()
-		if err != nil {
-			continue
+	select {
+	case err := <-errCh:
+		shutdownServers(httpServer, httpsServer)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
 		}
-		val := strings.TrimSpace(string(out))
-		if val != "" {
-			_ = flag.Set(key, val)
-		}
-	}
-}
-
-// normalizeAddr ensures a bare port number like "8080" is formatted as ":8080".
-func normalizeAddr(addr string) string {
-	addr = strings.TrimSpace(addr)
-	if addr == "" || addr == "0" {
-		return ""
-	}
-	if !strings.Contains(addr, ":") {
-		return ":" + addr
-	}
-	return addr
-}
-
-// dropPrivileges switches the current process to the specified system user.
-func dropPrivileges(username, rootCacheDir string) error {
-	if username == "" {
+		return err
+	case <-ctx.Done():
+		shutdownServers(httpServer, httpsServer)
 		return nil
 	}
-	u, err := user.Lookup(username)
-	if err != nil {
-		return err
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return err
-	}
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return err
-	}
-
-	if rootCacheDir != "" {
-		if err := prepareCacheDir(rootCacheDir, uid, gid); err != nil {
-			return err
-		}
-	}
-
-	if err := syscall.Setgroups(nil); err != nil {
-		return fmt.Errorf("setgroups: %w", err)
-	}
-	if err := syscall.Setgid(gid); err != nil {
-		return fmt.Errorf("setgid: %w", err)
-	}
-	if err := syscall.Setuid(uid); err != nil {
-		return fmt.Errorf("setuid: %w", err)
-	}
-	log.Printf("dropped privileges to user=%s (uid=%d gid=%d)", username, uid, gid)
-	return nil
 }
 
-// prepareCacheDir recursively ensures the cache directory and all entries are owned by uid and gid.
-func prepareCacheDir(cacheDir string, uid, gid int) error {
-	if err := os.MkdirAll(cacheDir, 0700); err != nil {
-		return err
-	}
-	// temporarily own cacheDir as root so we can traverse it without CAP_DAC_OVERRIDE
-	if err := os.Chown(cacheDir, 0, 0); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		child := path.Join(cacheDir, entry.Name())
-		if entry.IsDir() {
-			if err := prepareCacheDir(child, uid, gid); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.Chown(child, uid, gid); err != nil {
-			return err
-		}
-	}
-	return os.Chown(cacheDir, uid, gid)
-}
-
-func stripPort(hostport string) string {
-	host, _, err := net.SplitHostPort(hostport)
-	if err != nil {
-		return hostport
-	}
-	return host
+// shutdownServers performs a best-effort graceful shutdown of both HTTP servers.
+func shutdownServers(httpServer, httpsServer *http.Server) {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+	_ = httpsServer.Shutdown(shutdownCtx)
 }

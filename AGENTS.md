@@ -13,9 +13,9 @@ Non-obvious invariants and Snap packaging gotchas for `https-forward`.
 
 - **Per-CA cache layout:** Default `-ca=letsencrypt` uses `$SNAP_DATA/cache` (`acme_account+key`), while non-default CAs (`gts`, `letsencrypt-staging`) use isolated subdirectories (`cache/gts`, `cache/le-staging`) so account keys and certs don't mix across CAs.
 - **Wildcard fail-closed:** Entries under `*.domain` (suffix group or inline `*.domain target`) use ACME `dns-persist-01` and **must fail closed** in both `GetCertificate` and `hostPolicy`—never fall back to `http-01` / `tls-alpn-01`, which would leak private subdomains to public Certificate Transparency logs.
-- **Single-level wildcards only:** Multi-level prefixes (e.g. `foo.bar`) under a `*.domain` suffix must warn and be skipped/unhandled.
+- **Single-level wildcards only:** Multi-level prefixes (e.g. `foo.bar`) under a `*.domain` suffix must warn and be skipped/unhandled. When `-wildcard-fallback` is enabled (default `false`), unmatched single-level hosts under any configured `*.domain` wildcard zone serve the fallback page/404 using the wildcard cert so TLS handshakes don't reveal which subdomains exist.
 - **GTS registration:** Google Trust Services (`-ca=gts`) requires `-email`, `-eab-kid`, and `-eab-hmac` on initial account registration only; subsequent restarts reuse the cached `acme_account+key` without EAB.
-- **Snap options:** All runtime flags supported in Snap must be listed in `applySnapConfig()` (`main.go`); `snap/hooks/configure` restarts the daemon when `snap set` changes options.
+- **Snap options:** All runtime flags supported in Snap must be listed in `snapConfigKeys` (`sys.go`); `snap/hooks/configure` restarts the daemon when `snap set` changes options.
 
 ## Build, Test & Release
 

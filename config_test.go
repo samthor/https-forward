@@ -1,11 +1,20 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestConfigRedirectsAndWildcardSuffix(t *testing.T) {
@@ -23,7 +32,6 @@ a.b localhost:8081
 # Wildcard suffix (*.glebe.dev via dns-persist-01)
 *.glebe.dev
 jellyfin localhost:8096
-* localhost:9001
 foo.bar localhost:9999
 
 # Reset suffix
@@ -35,7 +43,7 @@ foo.bar localhost:9999
 		t.Fatal(err)
 	}
 
-	ch := &configHolder{}
+	ch := &configHolder{wildcardFallback: true}
 	if err := ch.Read(tmpFile); err != nil {
 		t.Fatal(err)
 	}
@@ -69,19 +77,38 @@ foo.bar localhost:9999
 		t.Fatalf("expected direct cert glob for anything.public.dev, got %+v", hcPublicGlob)
 	}
 
-	// Verify *.glebe.dev wildcard suffix applies to single-level entries and globs.
+	// Verify *.glebe.dev wildcard suffix applies to explicit single-level entries.
 	hcJelly, ok := ch.For("jellyfin.glebe.dev")
-	if !ok || hcJelly.wildcardBase != "glebe.dev" {
+	if !ok || hcJelly.wildcardBase != "glebe.dev" || hcJelly.target != "localhost:8096" {
 		t.Fatalf("expected wildcardBase=glebe.dev for jellyfin.glebe.dev, got %+v", hcJelly)
 	}
-	hcGlob, ok := ch.For("random.glebe.dev")
-	if !ok || hcGlob.wildcardBase != "glebe.dev" || hcGlob.target != "localhost:9001" {
-		t.Fatalf("expected wildcardBase=glebe.dev glob for random.glebe.dev, got %+v", hcGlob)
+
+	// Verify unmatched single-level host under *.glebe.dev gets wildcard fallback when enabled.
+	hcUnmatched, ok := ch.For("whatever.glebe.dev")
+	if !ok || hcUnmatched.wildcardBase != "glebe.dev" || hcUnmatched.proxy != nil || hcUnmatched.redirect != "" {
+		t.Fatalf("expected fallback hostConfig for whatever.glebe.dev, got %+v", hcUnmatched)
 	}
 
-	// Verify multi-level entry under *.glebe.dev is rejected and not handled.
+	// Verify multi-level entry under *.glebe.dev is rejected and not matched by fallback.
 	if hcInvalid, ok := ch.For("foo.bar.glebe.dev"); ok {
 		t.Fatalf("expected foo.bar.glebe.dev to be skipped/unhandled, got %+v", hcInvalid)
+	}
+
+	// Verify apex domain is not matched by wildcard fallback.
+	if hcApex, ok := ch.For("glebe.dev"); ok {
+		t.Fatalf("expected apex glebe.dev to be unhandled, got %+v", hcApex)
+	}
+
+	// Verify disabling wildcardFallback stops matching unlisted hosts.
+	chNoFallback := &configHolder{wildcardFallback: false}
+	if err := chNoFallback.Read(tmpFile); err != nil {
+		t.Fatal(err)
+	}
+	if hc, ok := chNoFallback.For("whatever.glebe.dev"); ok {
+		t.Fatalf("expected whatever.glebe.dev unhandled with wildcardFallback=false, got %+v", hc)
+	}
+	if _, ok := chNoFallback.For("jellyfin.glebe.dev"); !ok {
+		t.Fatalf("expected explicit jellyfin.glebe.dev still handled with wildcardFallback=false")
 	}
 
 	// Verify inline 2-column *.inline.dev uses a wildcard certificate.
@@ -124,5 +151,109 @@ func TestCAProfileAndPersistTXT(t *testing.T) {
 	}
 	if eab.KID != "my-kid" || string(eab.Key) != "test-hmac-key" {
 		t.Fatalf("unexpected EAB: %+v", eab)
+	}
+}
+
+func TestStorageRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	cacheDir := filepath.Join(t.TempDir(), "gts")
+	cache, err := openCertCache(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify account key generation and reload.
+	key1, err := loadOrCreateAccountKey(ctx, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key2, err := loadOrCreateAccountKey(ctx, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key1.Public().(*ecdsa.PublicKey).X.Cmp(key2.Public().(*ecdsa.PublicKey).X) != 0 {
+		t.Fatalf("expected reloaded account key to match generated key")
+	}
+
+	// Verify wildcard cert PEM encoding, caching, and freshness check.
+	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "*.glebe.dev"},
+		DNSNames:     []string{"*.glebe.dev"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(60 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &certKey.PublicKey, certKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes, err := encodePEMCert(certKey, [][]byte{der})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCachedWildcardCert(ctx, cache, "glebe.dev", pemBytes); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok := loadCachedWildcardCert(ctx, cache, "glebe.dev")
+	if !ok || loaded.Leaf.Subject.CommonName != "*.glebe.dev" {
+		t.Fatalf("expected fresh cached wildcard cert, got ok=%v cert=%+v", ok, loaded)
+	}
+}
+
+func TestHostRouterFallbackAndRedirects(t *testing.T) {
+	cfgText := `
+old.example.com https://new.example.com
+secret.example.com https://dest.example.com/fixed user:pass
+
+*.glebe.dev
+jellyfin localhost:8096
+`
+	tmpFile := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(tmpFile, []byte(cfgText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ch := &configHolder{wildcardFallback: true}
+	if err := ch.Read(tmpFile); err != nil {
+		t.Fatal(err)
+	}
+
+	router := newHostRouter(ch, 24*time.Hour, false)
+
+	// Unmatched wildcard host serves HTML fallback on "/" and 404 on other paths.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "https://whatever.glebe.dev/", nil)
+	req.Header.Set("Accept", "text/html")
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "¯\\_(ツ)_/¯") {
+		t.Fatalf("expected fallback HTML for whatever.glebe.dev, got code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if hsts := rec.Header().Get("Strict-Transport-Security"); hsts != "max-age=86400; includeSubDomains" {
+		t.Fatalf("unexpected HSTS header: %q", hsts)
+	}
+
+	rec404 := httptest.NewRecorder()
+	req404 := httptest.NewRequest("GET", "https://whatever.glebe.dev/api", nil)
+	router.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unmatched wildcard non-root path, got %d", rec404.Code)
+	}
+
+	// Protected redirect rejects missing auth and redirects with valid auth.
+	recUnauth := httptest.NewRecorder()
+	reqAuth := httptest.NewRequest("GET", "https://secret.example.com/x", nil)
+	router.ServeHTTP(recUnauth, reqAuth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without credentials, got %d", recUnauth.Code)
+	}
+
+	recAuth := httptest.NewRecorder()
+	reqAuth.SetBasicAuth("user", "pass")
+	router.ServeHTTP(recAuth, reqAuth)
+	if recAuth.Code != http.StatusFound || recAuth.Header().Get("Location") != "https://dest.example.com/fixed" {
+		t.Fatalf("expected 302 to fixed URL, got code=%d loc=%q", recAuth.Code, recAuth.Header().Get("Location"))
 	}
 }
